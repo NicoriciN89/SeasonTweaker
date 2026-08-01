@@ -5,7 +5,7 @@ using System.Linq;
 using System.Reflection;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(SeasonTweakerMod.SeasonTweaker), "SeasonTweaker", "2.0.0", "Modder")]
+[assembly: MelonInfo(typeof(SeasonTweakerMod.SeasonTweaker), "SeasonTweaker", "2.0.0", "NicoriciN")]
 [assembly: MelonGame("Crate Entertainment", "Farthest Frontier")]
 // Load after all default-priority mods (including VC_ConfigurableCropFields),
 // so crop day scaling runs after VC has applied its configured values.
@@ -33,6 +33,17 @@ namespace SeasonTweakerMod
         // Original (unscaled) crop day values, cached the first time each record is seen,
         // so re-entering a map always scales from the true base value instead of compounding.
         private static readonly Dictionary<object, (int planting, int mature, int rot)> _originalCropDays = new Dictionary<object, (int, int, int)>();
+
+        // VC_ConfigurableCropFields (and possibly other crop-config mods) don't apply their
+        // settings on scene init — they poll in OnUpdate() and write once GameManager appears,
+        // which happens *after* our OnSceneWasInitialized has already scaled the records. If we
+        // scale first, VC's absolute values overwrite ours with unscaled numbers a few frames
+        // later. So crop-day scaling is deferred to OnUpdate too, running a grace period after
+        // GameManager first appears so any such mod gets to write its own values first.
+        private bool _mapCropScalePending;
+        private bool _mapCropScaleDone;
+        private int _framesSinceGameManagerSeen;
+        private const int CROP_SCALE_DELAY_FRAMES = 30;
 
         public override void OnInitializeMelon()
         {
@@ -64,7 +75,6 @@ namespace SeasonTweakerMod
             if (sceneName != "Map") return;
             int daysPerMonth = System.Math.Max(1, _entry?.Value ?? VANILLA_DAYS);
             float ratio = (float)daysPerMonth / VANILLA_DAYS;
-            bool doScale = _scaleCropDaysEntry?.Value == true && daysPerMonth != VANILLA_DAYS;
 
             // As of Farthest Frontier v1.1.x, TimeManager has no DaysInMonth field and
             // DAYS_PER_MONTH/DAYS_PER_YEAR/season-boundary days are compile-time constants.
@@ -75,16 +85,41 @@ namespace SeasonTweakerMod
                 _seasonPatchApplied = ApplySeasonPatch();
 
             // maintenanceLengthInDays now lives on AgricultureManager, not on the (now gone)
-            // CropFieldMaintenance type. Postfix its getter to scale the returned value.
+            // CropFieldMaintenance type. Postfix its getter to scale the returned value. This is
+            // a postfix on the getter (not a field overwrite), so it's safe regardless of when
+            // VC_ConfigurableCropFields writes its own value to the backing field.
+            bool doScale = _scaleCropDaysEntry?.Value == true && daysPerMonth != VANILLA_DAYS;
             _maintenanceRatio = doScale ? ratio : 1f;
             if (!_maintenancePatchApplied)
                 _maintenancePatchApplied = ApplyMaintenancePatch();
 
-            if (doScale)
-                ScaleCropFieldDays(ratio);
+            // daysOfPlanting/daysToMature/daysToRot ARE a direct field overwrite, so they race
+            // against VC_ConfigurableCropFields (which writes them in OnUpdate, after scene init).
+            // Defer to OnUpdate and wait a grace period so we always scale whatever VC left behind.
+            _originalCropDays.Clear();
+            _mapCropScalePending = doScale;
+            _mapCropScaleDone = false;
+            _framesSinceGameManagerSeen = 0;
 
             if (daysPerMonth == VANILLA_DAYS) return;
-            MelonLogger.Msg($"[SeasonTweaker] Active for this map: season windows x{ratio:F2}" + (doScale ? $", crop/maintenance days x{ratio:F2}" : ", crop/maintenance days unscaled"));
+            MelonLogger.Msg($"[SeasonTweaker] Season windows x{ratio:F2}" + (doScale ? $"; crop/maintenance days x{ratio:F2} (crop days apply shortly, after other crop-config mods run)" : "; crop/maintenance days unscaled"));
+        }
+
+        public override void OnUpdate()
+        {
+            if (!_mapCropScalePending || _mapCropScaleDone) return;
+
+            // Match VC_ConfigurableCropFields's own readiness check (GameObject.Find("GameManager"))
+            // so we key off the exact same signal it uses to decide the game is ready.
+            if (GameObject.Find("GameManager") == null) return;
+
+            _framesSinceGameManagerSeen++;
+            if (_framesSinceGameManagerSeen < CROP_SCALE_DELAY_FRAMES) return;
+
+            int daysPerMonth = System.Math.Max(1, _entry?.Value ?? VANILLA_DAYS);
+            float ratio = (float)daysPerMonth / VANILLA_DAYS;
+            ScaleCropFieldDays(ratio);
+            _mapCropScaleDone = true;
         }
 
         // Scales daysOfPlanting/daysToMature/daysToRot on every loaded VegetableFieldsRecord.
