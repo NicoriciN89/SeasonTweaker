@@ -49,9 +49,29 @@ Changes take effect after reloading the map.
 
 ## Compatibility
 
+### VC_ConfigurableCropFields
+
+[VC_ConfigurableCropFields](https://www.nexusmods.com/farthestfrontier/mods/67) writes absolute
+`daysToMature` / `daysToRot` / `daysOfPlanting` / `maintenanceLengthInDays` values directly onto
+the same fields SeasonTweaker scales — and it does so from `OnUpdate()` (polling for `GameManager`
+to appear), not on scene init, so it applies its values *after* SeasonTweaker's own scene-init hook
+would normally run. To stay compatible, SeasonTweaker defers its crop-day scaling to `OnUpdate()`
+too, gated on the same `GameObject.Find("GameManager")` readiness check plus a short grace period,
+so it always scales whatever VC last wrote instead of racing it. Season-window scaling
+(`AddSeason`) and maintenance-length scaling (a Harmony postfix on the getter, not a field
+overwrite) aren't affected by this race and apply immediately on scene init.
+
+VC does not support changing its settings mid-session without reloading the map — its own
+`OnUpdate` logic only re-runs after a return to the main menu — so SeasonTweaker doesn't need a
+live-reload path either; scaling is correctly re-applied on every map load, which is the only time
+VC's values can change anyway.
+
+VC's other settings (`Grids per farmer multiplier`, `Maintenance weed suppression`, fertility/frost/
+heat modifiers) don't overlap with anything SeasonTweaker touches and need no special handling.
+
 | Mod | Status |
 |-----|--------|
-| [VC_ConfigurableCropFields](https://www.nexusmods.com/farthestfrontier/mods/67) | ✅ Fully compatible — SeasonTweaker loads after VC (`MelonPriority = -1`) and scales VC's configured values correctly |
+| [VC_ConfigurableCropFields](https://www.nexusmods.com/farthestfrontier/mods/67) | ✅ Fully compatible — see above |
 | Other mods that do not touch `SeasonalComponentBase.AddSeason`, `VegetableFieldsRecord`, or `AgricultureManager.maintenanceLengthInDays` | ✅ Compatible |
 
 ## Building from Source
