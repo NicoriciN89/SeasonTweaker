@@ -1,9 +1,11 @@
 using HarmonyLib;
 using MelonLoader;
+using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(SeasonTweakerMod.SeasonTweaker), "SeasonTweaker", "1.2.0", "Modder")]
+[assembly: MelonInfo(typeof(SeasonTweakerMod.SeasonTweaker), "SeasonTweaker", "2.0.0", "Modder")]
 [assembly: MelonGame("Crate Entertainment", "Farthest Frontier")]
 // Load after all default-priority mods (including VC_ConfigurableCropFields),
 // so crop day scaling runs after VC has applied its configured values.
@@ -19,9 +21,18 @@ namespace SeasonTweakerMod
         private MelonPreferences_Entry<int> _entry;
         private MelonPreferences_Entry<bool>? _scaleCropDaysEntry;
 
-        // Maintenance Harmony patch state
+        // Ratio applied by the AddSeason Harmony patch (updated every map load).
+        private static float _seasonRatio = 1f;
+
+        // Ratio applied by the maintenanceLengthInDays Harmony patch (updated every map load).
         private static float _maintenanceRatio = 1f;
+
+        private bool _seasonPatchApplied;
         private bool _maintenancePatchApplied;
+
+        // Original (unscaled) crop day values, cached the first time each record is seen,
+        // so re-entering a map always scales from the true base value instead of compounding.
+        private static readonly Dictionary<object, (int planting, int mature, int rot)> _originalCropDays = new Dictionary<object, (int, int, int)>();
 
         public override void OnInitializeMelon()
         {
@@ -35,10 +46,10 @@ namespace SeasonTweakerMod
                              "Сезонные окна масштабируются автоматически. Требует перезагрузки карты.");
             _scaleCropDaysEntry = cat.CreateEntry("Scale_Crop_Days", true,
                 display_name: "Scale Crop Days",
-                description: "Scale crop daysToMature, daysToRot and CropFieldMaintenance.maintenanceLengthInDays " +
+                description: "Scale crop daysToMature, daysToRot, daysOfPlanting and maintenanceLengthInDays " +
                              "proportionally to Days_Per_Month. Runs after VC_ConfigurableCropFields, so it scales " +
                              "VC values correctly. Set false to keep crop days unscaled (absolute, as set by VC). " +
-                             "/ Масштабировать дни созревания, гниения и техобслуживания пропорционально Days_Per_Month. " +
+                             "/ Масштабировать дни созревания, гниения, посадки и техобслуживания пропорционально Days_Per_Month. " +
                              "Запускается после VC_ConfigurableCropFields. Установите false чтобы " +
                              "оставить дни урожая без масштабирования.");
             // Write defaults only on first launch; no disk I/O on subsequent starts
@@ -55,49 +66,31 @@ namespace SeasonTweakerMod
             float ratio = (float)daysPerMonth / VANILLA_DAYS;
             bool doScale = _scaleCropDaysEntry?.Value == true && daysPerMonth != VANILLA_DAYS;
 
-            // Update maintenance scaling ratio every map load; apply Harmony patch once.
-            // The postfix on CropFieldMaintenance.get_maintenanceLengthInDays runs after
-            // VC_ConfigurableCropFields (MelonPriority -1), so it scales the VC value.
+            // As of Farthest Frontier v1.1.x, TimeManager has no DaysInMonth field and
+            // DAYS_PER_MONTH/DAYS_PER_YEAR/season-boundary days are compile-time constants.
+            // The only real lever for season length is SeasonalComponentBase.AddSeason(start, end),
+            // which every seasonal window (crop fields, foraging, wildlife, etc.) funnels through.
+            _seasonRatio = (daysPerMonth == VANILLA_DAYS) ? 1f : ratio;
+            if (!_seasonPatchApplied)
+                _seasonPatchApplied = ApplySeasonPatch();
+
+            // maintenanceLengthInDays now lives on AgricultureManager, not on the (now gone)
+            // CropFieldMaintenance type. Postfix its getter to scale the returned value.
             _maintenanceRatio = doScale ? ratio : 1f;
             if (!_maintenancePatchApplied)
                 _maintenancePatchApplied = ApplyMaintenancePatch();
 
-            if (daysPerMonth == VANILLA_DAYS) return;
-
-            // Patch TimeManager.DaysInMonth
-            var tm = UnitySingleton<TimeManager>.Instance;
-            if (tm != null)
-            {
-                var f = Traverse.Create(tm).Field("DaysInMonth");
-                if (f.FieldExists())
-                {
-                    f.SetValue(daysPerMonth);
-                    MelonLogger.Msg($"[SeasonTweaker] TimeManager.DaysInMonth set to {daysPerMonth}");
-                }
-                else
-                    MelonLogger.Warning("[SeasonTweaker] DaysInMonth field not found on TimeManager.");
-            }
-
-            // Scale all SeasonalComponentBase season windows
-            var allScb = Object.FindObjectsOfType<SeasonalComponentBase>();
-            int count = 0;
-            foreach (var scb in allScb)
-            {
-                var t = Traverse.Create(scb);
-                ScaleField(t, "startingDayInclusive", ratio);
-                ScaleField(t, "endingDayInclusive", ratio);
-                ScaleField(t, "legacyStartingDayInclusive", ratio);
-                ScaleField(t, "legacyEndingDayInclusive", ratio);
-                count++;
-            }
-            MelonLogger.Msg($"[SeasonTweaker] Scaled {count} SeasonalComponentBase instances x{ratio:F2}");
-
-            // Scale crop maturation/rot days — compatible with VC_ConfigurableCropFields.
-            // SeasonTweaker has priority -1, so VC has already applied its values by now.
             if (doScale)
                 ScaleCropFieldDays(ratio);
+
+            if (daysPerMonth == VANILLA_DAYS) return;
+            MelonLogger.Msg($"[SeasonTweaker] Active for this map: season windows x{ratio:F2}" + (doScale ? $", crop/maintenance days x{ratio:F2}" : ", crop/maintenance days unscaled"));
         }
 
+        // Scales daysOfPlanting/daysToMature/daysToRot on every loaded VegetableFieldsRecord.
+        // These records live in ObjectDataStore and are shared (not per-instance), reloaded fresh
+        // from disk whenever the game returns to the main menu, so we cache true originals here
+        // to stay correct even if a reload doesn't fully clear ObjectDataStore.
         private static void ScaleCropFieldDays(float ratio)
         {
             var asm = System.AppDomain.CurrentDomain.GetAssemblies()
@@ -108,43 +101,108 @@ namespace SeasonTweakerMod
                 return;
             }
 
-            int cfCount = 0, cpCount = 0;
-
-            // Scale daysToMature and daysToRot on all Cropfield instances
-            var cropfieldType = asm.GetType("Cropfield");
-            if (cropfieldType != null)
+            var storeType = asm.GetType("ObjectDataStore");
+            var recordType = asm.GetType("VegetableFieldsRecord");
+            if (storeType == null || recordType == null)
             {
-                foreach (var obj in Object.FindObjectsOfType(cropfieldType))
-                {
-                    var t = Traverse.Create(obj);
-                    ScaleIntProperty(t, "daysToMature", ratio);
-                    ScaleIntProperty(t, "daysToRot", ratio);
-                    cfCount++;
-                }
+                MelonLogger.Warning("[SeasonTweaker] ObjectDataStore/VegetableFieldsRecord not found — crop day scaling skipped.");
+                return;
             }
-            else
-                MelonLogger.Warning("[SeasonTweaker] Cropfield type not found — daysToMature/daysToRot scaling skipped.");
 
-            // Scale daysOfPlanting on all CropPlanting instances.
-            // Guard: FindObjectsOfType throws ArgumentException for non-UnityEngine.Object types.
-            var cropPlantingType = asm.GetType("CropPlanting");
-            if (cropPlantingType != null && typeof(Object).IsAssignableFrom(cropPlantingType))
+            var getAll = storeType.GetMethod("GetAllDataRecords", BindingFlags.Public | BindingFlags.Static)
+                ?.MakeGenericMethod(recordType);
+            if (getAll == null)
             {
-                foreach (var obj in Object.FindObjectsOfType(cropPlantingType))
-                {
-                    var t = Traverse.Create(obj);
-                    ScaleIntProperty(t, "daysOfPlanting", ratio);
-                    cpCount++;
-                }
+                MelonLogger.Warning("[SeasonTweaker] ObjectDataStore.GetAllDataRecords not found — crop day scaling skipped.");
+                return;
             }
-            else if (cropPlantingType != null)
-                MelonLogger.Msg("[SeasonTweaker] CropPlanting is not a UnityEngine.Object — daysOfPlanting scaling skipped (not a MonoBehaviour).");
 
-            MelonLogger.Msg($"[SeasonTweaker] Crop days scaled: {cfCount} Cropfield, {cpCount} CropPlanting (x{ratio:F2}).");
+            var records = getAll.Invoke(null, null) as System.Collections.IEnumerable;
+            if (records == null) return;
+
+            int count = 0;
+            foreach (var record in records)
+            {
+                if (!_originalCropDays.TryGetValue(record, out var original))
+                {
+                    var t0 = Traverse.Create(record);
+                    original = (
+                        t0.Property("daysOfPlanting").GetValue<int>(),
+                        t0.Property("daysToMature").GetValue<int>(),
+                        t0.Property("daysToRot").GetValue<int>()
+                    );
+                    _originalCropDays[record] = original;
+                }
+
+                var t = Traverse.Create(record);
+                SetIfPositive(t, "daysOfPlanting", original.planting, ratio);
+                SetIfPositive(t, "daysToMature", original.mature, ratio);
+                SetIfPositive(t, "daysToRot", original.rot, ratio);
+                count++;
+            }
+            MelonLogger.Msg($"[SeasonTweaker] Crop days scaled on {count} VegetableFieldsRecord entries (x{ratio:F2}).");
         }
 
-        // Applies a Harmony postfix on CropFieldMaintenance.get_maintenanceLengthInDays once.
-        // The postfix multiplies the returned value by _maintenanceRatio (updated each map load).
+        private static void SetIfPositive(Traverse t, string propertyName, int originalValue, float ratio)
+        {
+            if (originalValue <= 0) return;
+            t.Property(propertyName).SetValue(Mathf.RoundToInt(originalValue * ratio));
+        }
+
+        // Patches SeasonalComponentBase.AddSeason so every seasonal window — crop planting,
+        // foraging sources, wildlife, etc. — gets scaled at the single choke point they all share.
+        private bool ApplySeasonPatch()
+        {
+            var asm = System.AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => a.GetName().Name == "Assembly-CSharp");
+            if (asm == null)
+            {
+                MelonLogger.Warning("[SeasonTweaker] Assembly-CSharp not found — season patch skipped.");
+                return false;
+            }
+            var scbType = asm.GetType("SeasonalComponentBase");
+            if (scbType == null)
+            {
+                MelonLogger.Warning("[SeasonTweaker] SeasonalComponentBase type not found — season patch skipped.");
+                return false;
+            }
+            var method = AccessTools.Method(scbType, "AddSeason", new[] { typeof(int), typeof(int) });
+            if (method == null)
+            {
+                MelonLogger.Warning("[SeasonTweaker] AddSeason method not found — season patch skipped.");
+                return false;
+            }
+            HarmonyInstance.Patch(method,
+                prefix: new HarmonyMethod(typeof(SeasonTweaker), nameof(Prefix_AddSeason)));
+            MelonLogger.Msg("[SeasonTweaker] Patched SeasonalComponentBase.AddSeason for scaling.");
+            return true;
+        }
+
+        // Harmony prefix: rescales (seasonStart, seasonEnd) around the day-360 year before the
+        // original method runs, so vanilla's hardcoded 78/171/265/355 boundaries stretch or
+        // shrink with Days_Per_Month while keeping spring/summer/autumn/winter proportions intact.
+        private static bool Prefix_AddSeason(ref int seasonStart, ref int seasonEnd)
+        {
+            if (_seasonRatio == 1f) return true;
+
+            const int yearStart = 78; // TimeManager.FIRST_DAY_OF_YEAR + 1 (first day of spring)
+            const int yearLen = 360;  // TimeManager.DAYS_PER_YEAR
+
+            seasonStart = ScaleDayOfYear(seasonStart, yearStart, yearLen, _seasonRatio);
+            seasonEnd = ScaleDayOfYear(seasonEnd, yearStart, yearLen, _seasonRatio);
+            return true;
+        }
+
+        private static int ScaleDayOfYear(int day, int yearStart, int yearLen, float ratio)
+        {
+            int offset = day - yearStart;
+            if (offset < 0) offset += yearLen;
+            int scaled = Mathf.RoundToInt(offset * ratio) % yearLen;
+            int result = yearStart + scaled;
+            if (result > yearLen) result -= yearLen;
+            return result;
+        }
+
         private bool ApplyMaintenancePatch()
         {
             var asm = System.AppDomain.CurrentDomain.GetAssemblies()
@@ -154,13 +212,13 @@ namespace SeasonTweakerMod
                 MelonLogger.Warning("[SeasonTweaker] Assembly-CSharp not found — maintenance patch skipped.");
                 return false;
             }
-            var maintType = asm.GetType("CropFieldMaintenance");
-            if (maintType == null)
+            var agriType = asm.GetType("AgricultureManager");
+            if (agriType == null)
             {
-                MelonLogger.Warning("[SeasonTweaker] CropFieldMaintenance type not found — maintenance patch skipped.");
+                MelonLogger.Warning("[SeasonTweaker] AgricultureManager type not found — maintenance patch skipped.");
                 return false;
             }
-            var getter = AccessTools.PropertyGetter(maintType, "maintenanceLengthInDays");
+            var getter = AccessTools.PropertyGetter(agriType, "maintenanceLengthInDays");
             if (getter == null)
             {
                 MelonLogger.Warning("[SeasonTweaker] maintenanceLengthInDays getter not found — maintenance patch skipped.");
@@ -168,42 +226,14 @@ namespace SeasonTweakerMod
             }
             HarmonyInstance.Patch(getter,
                 postfix: new HarmonyMethod(typeof(SeasonTweaker), nameof(Postfix_MaintenanceLengthInDays)));
-            MelonLogger.Msg("[SeasonTweaker] Patched CropFieldMaintenance.maintenanceLengthInDays for scaling.");
+            MelonLogger.Msg("[SeasonTweaker] Patched AgricultureManager.maintenanceLengthInDays for scaling.");
             return true;
         }
 
-        // Harmony postfix: scales the returned maintenance length by the active ratio.
         private static void Postfix_MaintenanceLengthInDays(ref int __result)
         {
             if (_maintenanceRatio != 1f)
                 __result = Mathf.RoundToInt(__result * _maintenanceRatio);
-        }
-
-        private static void ScaleIntProperty(Traverse t, string name, float ratio)
-        {
-            // Try as property first (C# auto-property), then as raw field
-            var prop = t.Property(name);
-            if (prop.PropertyExists())
-            {
-                int v = prop.GetValue<int>();
-                if (v > 0) prop.SetValue(Mathf.RoundToInt(v * ratio));
-                return;
-            }
-            var field = t.Field(name);
-            if (field.FieldExists())
-            {
-                int v = field.GetValue<int>();
-                if (v > 0) field.SetValue(Mathf.RoundToInt(v * ratio));
-            }
-        }
-
-        private static void ScaleField(Traverse t, string name, float ratio)
-        {
-            var f = t.Field(name);
-            if (!f.FieldExists()) return;
-            int v = f.GetValue<int>();
-            if (v == 0) return;
-            f.SetValue(Mathf.RoundToInt(v * ratio));
         }
     }
 }

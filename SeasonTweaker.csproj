@@ -7,7 +7,7 @@
     <Optimize>true</Optimize>
   </PropertyGroup>
   <PropertyGroup>
-    <GameDir>e:\games\Farthest.Frontier.v1.1.0\Farthest Frontier (Mono)</GameDir>
+    <GameDir>e:\games\Farthest Frontier\Farthest Frontier (Mono)</GameDir>
     <ManagedDir>$(GameDir)\Farthest Frontier_Data\Managed</ManagedDir>
     <MelonDir>$(GameDir)\MelonLoader\net35</MelonDir>
     <OutputPath>$(GameDir)\Mods\</OutputPath>
@@ -20,4 +20,11 @@
     <Reference Include="MelonLoader"><HintPath>$(MelonDir)\MelonLoader.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.CoreModule"><HintPath>$(ManagedDir)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
+  <PropertyGroup>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+  </PropertyGroup>
+  <Target Name="DeleteUnwantedOutputs" AfterTargets="Build">
+    <Delete Files="$(OutputPath)$(AssemblyName).deps.json" />
+    <Delete Files="$(OutputPath)$(AssemblyName).pdb" />
+  </Target>
 </Project>
