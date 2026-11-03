@@ -7,7 +7,7 @@
     <Optimize>true</Optimize>
   </PropertyGroup>
   <PropertyGroup>
-    <GameDir>e:\games\Farthest Frontier\Farthest Frontier (Mono)</GameDir>
+    <GameDir>..\..</GameDir>
     <ManagedDir>$(GameDir)\Farthest Frontier_Data\Managed</ManagedDir>
     <MelonDir>$(GameDir)\MelonLoader\net35</MelonDir>
     <OutputPath>$(GameDir)\Mods\</OutputPath>
@@ -16,6 +16,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="Assembly-CSharp"><HintPath>$(ManagedDir)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Assembly-CSharp-firstpass"><HintPath>$(ManagedDir)\Assembly-CSharp-firstpass.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="0Harmony"><HintPath>$(MelonDir)\0Harmony.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="MelonLoader"><HintPath>$(MelonDir)\MelonLoader.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="UnityEngine.CoreModule"><HintPath>$(ManagedDir)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
