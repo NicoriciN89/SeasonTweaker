@@ -17,7 +17,7 @@ With longer seasons, villagers get more real time to work per season, while food
 ## Requirements
 
 - [MelonLoader](https://melonwiki.xyz/) 0.7.0 or newer
-- Farthest Frontier v1.1.2 (Mono)
+- Farthest Frontier v1.1.2a (Mono)
 
 ## Installation
 
